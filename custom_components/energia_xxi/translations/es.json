@@ -27,7 +27,8 @@
     "error": {
       "cannot_connect": "No se ha podido conectar u obtener los contratos",
       "invalid_auth": "Autenticación incorrecta",
-      "unknown": "Error inesperado"
+      "unknown": "Error inesperado",
+      "wrong_account": "Estas credenciales son de una cuenta que no tiene el contrato configurado"
     },
     "abort": {
       "already_configured": "Este contrato ya está configurado",
@@ -47,6 +48,11 @@
       "latest_bill": {
         "name": "Última factura"
       }
+    }
+  },
+  "exceptions": {
+    "refresh_cooldown": {
+      "message": "Energía XXI se actualizó hace menos de 5 minutos. Vuelve a intentarlo en {minutes} min"
     }
   }
 }

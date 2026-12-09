@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from html.parser import HTMLParser
 from typing import Any
 
-from aiohttp import ClientError, ClientSession
+from aiohttp import (
+    ClientError,
+    ClientResponse,
+    ClientResponseError,
+    ClientSession,
+    ClientTimeout,
+    TooManyRedirects,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -24,6 +33,46 @@ BILL_LIST_PATH = (
     "/sites/Satellite?c=Page&pagename=SiteEntry_IB_ES%2FBill_Search%2FSearch_List"
 )
 
+# Portal pages are well under 1 MiB. HTML is parsed on the event loop, so cap
+# what we read and parse.
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
+REQUEST_TIMEOUT = ClientTimeout(total=60, connect=20)
+
+# One request per billing period is made on every update; the period list
+# comes from the portal, so bound it (far more than the portal shows).
+MAX_HISTORICAL_PERIODS = 36
+
+# Hidden login form fields posted back to the portal (allowlist).
+LOGIN_FORM_FIELDS = frozenset({"location", "loginurl", "service"})
+
+# Sanity bounds for values parsed from portal HTML. 5,000 kWh/day is about
+# 208 kW running all day, far above any supply Energía XXI serves.
+MAX_DAILY_ENERGY_KWH = 5000.0
+MAX_BILL_AMOUNT_EUR = 100_000.0
+
+
+def is_valid_daily_energy(value: float) -> bool:
+    """Daily consumption must be finite, non-negative and plausible."""
+    return math.isfinite(value) and 0 <= value <= MAX_DAILY_ENERGY_KWH
+
+
+def is_valid_bill_amount(value: float) -> bool:
+    """Bills may be negative (credit notes) but must be finite and plausible."""
+    return math.isfinite(value) and abs(value) <= MAX_BILL_AMOUNT_EUR
+
+
+def _daily_energy(raw_values: Iterable[str]) -> float | None:
+    """Sum the per-period values of one day, or None if any is invalid.
+
+    Raises ValueError for values that are not numbers at all.
+    """
+    values = [float(value) for value in raw_values]
+    if not all(math.isfinite(value) and value >= 0 for value in values):
+        return None
+    total = round(sum(values), 3)
+    return total if is_valid_daily_energy(total) else None
+
 
 class EnergiaXXIError(Exception):
     pass
@@ -37,11 +86,21 @@ class EnergiaXXIParseError(EnergiaXXIError):
     pass
 
 
+def masked_contract_label(number: str) -> str:
+    """Return a non-identifying label such as "Contrato ••••1234"."""
+    return f"Contrato ••••{number[-4:]}"
+
+
 @dataclass(frozen=True, slots=True)
 class Contract:
     number: str
     label: str
     attributes: dict[str, str]
+
+    @property
+    def address(self) -> str:
+        """Supply address as shown by the portal (personal data)."""
+        return self.attributes.get("data-address", "").strip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +121,23 @@ class EnergiaXXIData:
     bills: list[Bill]
 
 
+class _LoginFormParser(HTMLParser):
+    """Collect the allowlisted hidden fields of the login form."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fields: dict[str, str] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "input":
+            return
+        values = {key.lower(): value for key, value in attrs}
+        name = values.get("name")
+        value = values.get("value")
+        if name in LOGIN_FORM_FIELDS and value is not None:
+            self.fields[name] = value
+
+
 class _ContractParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -72,12 +148,11 @@ class _ContractParser(HTMLParser):
         if tag != "option" or values.get("hasconsum") != "true":
             return
         number = values.get("value", "")
-        address = values.get("data-address", "").strip()
         if number.isdigit():
             self.contracts.append(
                 Contract(
                     number=number,
-                    label=address or f"Contrato {number[-4:]}",
+                    label=masked_contract_label(number),
                     attributes=values,
                 )
             )
@@ -125,17 +200,37 @@ class _BillParser(HTMLParser):
         if tag != "td" or not self.in_amount:
             return
         self.in_amount = False
-        if not self.current_date:
+        # Each date belongs to one amount cell, valid or not.
+        raw_date, self.current_date = self.current_date, None
+        if not raw_date:
             return
         try:
-            bill_date = date.fromisoformat(
-                "-".join(reversed(self.current_date.split("/")))
-            )
+            bill_date = date.fromisoformat("-".join(reversed(raw_date.split("/"))))
             amount = float(self.amount_text.strip().replace(".", "").replace(",", "."))
         except ValueError:
             return
+        if not is_valid_bill_amount(amount):
+            _LOGGER.debug("Skipping invalid bill amount dated %s", bill_date)
+            return
         self.bills.append(Bill(date=bill_date, amount_eur=amount))
-        self.current_date = None
+
+
+async def _read_text(response: ClientResponse) -> str:
+    """Read at most MAX_RESPONSE_BYTES of the body and decode it leniently."""
+    if (
+        response.content_length is not None
+        and response.content_length > MAX_RESPONSE_BYTES
+    ):
+        raise EnergiaXXIError("Energía XXI response is too large")
+    body = bytearray()
+    async for chunk in response.content.iter_chunked(_READ_CHUNK_BYTES):
+        body += chunk
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise EnergiaXXIError("Energía XXI response is too large")
+    try:
+        return body.decode(response.charset or "utf-8", errors="replace")
+    except LookupError:
+        return body.decode("utf-8", errors="replace")
 
 
 class EnergiaXXIClient:
@@ -148,6 +243,7 @@ class EnergiaXXIClient:
     async def _request_text(
         self, method: str, path: str, *, retry_auth: bool = True, **kwargs: Any
     ) -> str:
+        kwargs.setdefault("timeout", REQUEST_TIMEOUT)
         try:
             async with self._session.request(
                 method, f"{BASE_URL}{path}", **kwargs
@@ -155,7 +251,7 @@ class EnergiaXXIClient:
                 status = response.status
                 if status not in (401, 403):
                     response.raise_for_status()
-                    html = await response.text()
+                    html = await _read_text(response)
                 else:
                     html = ""
         except (TimeoutError, ClientError) as err:
@@ -165,9 +261,27 @@ class EnergiaXXIClient:
                 path.split("?", 1)[0],
                 type(err).__name__,
             )
-            if method == "POST" and path == LOGIN_ACTION:
-                raise EnergiaXXIAuthError("Energía XXI rejected the login") from err
-            raise EnergiaXXIError("Unable to communicate with Energía XXI") from err
+            # "from None": aiohttp error strings include the final URL after
+            # redirects (which can carry SSO tickets), and HA logs exception
+            # chains. Keep only the exception type and HTTP status.
+            #
+            # Only a redirect loop on the login POST means the portal rejected
+            # the credentials. Timeouts, connection errors and 5xx responses
+            # are transient: they must not trigger reauth.
+            if (
+                isinstance(err, TooManyRedirects)
+                and method == "POST"
+                and path == LOGIN_ACTION
+            ):
+                raise EnergiaXXIAuthError(
+                    "Energía XXI rejected the login (redirect loop)"
+                ) from None
+            detail = type(err).__name__
+            if isinstance(err, ClientResponseError):
+                detail = f"{detail}, HTTP {err.status}"
+            raise EnergiaXXIError(
+                f"Unable to communicate with Energía XXI ({detail})"
+            ) from None
         is_login_request = path in (LOGIN_PATH, LOGIN_ACTION)
 
         session_expired = (
@@ -191,15 +305,9 @@ class EnergiaXXIClient:
     async def authenticate(self) -> None:
         self._authenticated = False
         login_page = await self._request_text("GET", LOGIN_PATH, retry_auth=False)
-        fields = {
-            name: value
-            for name, value in re.findall(
-                r'<input[^>]+name=["\']([^"\']+)["\'][^>]+value=["\']([^"\']*)',
-                login_page,
-                re.IGNORECASE,
-            )
-            if name in {"location", "loginurl", "service"}
-        }
+        form_parser = _LoginFormParser()
+        form_parser.feed(login_page)
+        fields = dict(form_parser.fields)
         if "alias" in login_page and "password" in login_page:
             fields.update(
                 {
@@ -278,9 +386,18 @@ class EnergiaXXIClient:
         consumptions = self._parse_current_consumptions(combo)
         period_parser = _PeriodParser()
         period_parser.feed(combo)
-        for period in period_parser.periods:
-            if period.get("isperiodactual") == "true":
-                continue
+        historical = [
+            period
+            for period in period_parser.periods
+            if period.get("isperiodactual") != "true"
+        ]
+        if len(historical) > MAX_HISTORICAL_PERIODS:
+            _LOGGER.debug(
+                "Portal offers %s historical periods; fetching the first %s",
+                len(historical),
+                MAX_HISTORICAL_PERIODS,
+            )
+        for period in historical[:MAX_HISTORICAL_PERIODS]:
             detail = await self._request_text(
                 "POST",
                 CONSUMPTION_DETAIL_PATH,
@@ -343,42 +460,38 @@ class EnergiaXXIClient:
             if not raw_periods:
                 continue
             try:
-                consumptions.append(
-                    Consumption(
-                        date=date.fromisoformat(raw_date) + timedelta(days=1),
-                        energy_kwh=round(
-                            sum(float(value) for value in raw_periods.split("-")), 3
-                        ),
-                    )
-                )
+                consumption_date = date.fromisoformat(raw_date) + timedelta(days=1)
+                energy = _daily_energy(raw_periods.split("-"))
             except ValueError:
                 continue
+            if energy is None:
+                _LOGGER.debug("Skipping invalid consumption for %s", consumption_date)
+                continue
+            consumptions.append(Consumption(date=consumption_date, energy_kwh=energy))
         return consumptions
 
     def _parse_historical_consumptions(self, html: str) -> list[Consumption]:
-        patterns = {
-            name: re.search(rf"{name}\s*=\s*['\"]([^'\"]*)", html)
-            for name in ("arryHighArea", "arryRestArea", "arryLowArea", "arrayDates")
-        }
-        if any(match is None for match in patterns.values()):
-            return []
-        dates = patterns["arrayDates"].group(1).split("=")
+        arrays: dict[str, list[str]] = {}
+        for name in ("arryHighArea", "arryRestArea", "arryLowArea", "arrayDates"):
+            match = re.search(rf"{name}\s*=\s*['\"]([^'\"]*)", html)
+            if match is None:
+                return []
+            arrays[name] = match.group(1).split("=")
+        dates = arrays["arrayDates"]
         period_values = [
-            patterns[name].group(1).split("=")
-            for name in ("arryHighArea", "arryRestArea", "arryLowArea")
+            arrays[name] for name in ("arryHighArea", "arryRestArea", "arryLowArea")
         ]
         consumptions = []
         for index, raw_date in enumerate(dates):
             try:
-                energy = sum(float(values[index]) for values in period_values)
-                consumptions.append(
-                    Consumption(
-                        date=date.fromisoformat(raw_date) + timedelta(days=1),
-                        energy_kwh=round(energy, 3),
-                    )
-                )
+                consumption_date = date.fromisoformat(raw_date) + timedelta(days=1)
+                energy = _daily_energy(values[index] for values in period_values)
             except (IndexError, ValueError):
                 continue
+            if energy is None:
+                _LOGGER.debug("Skipping invalid consumption for %s", consumption_date)
+                continue
+            consumptions.append(Consumption(date=consumption_date, energy_kwh=energy))
         return consumptions
 
     async def _get_bills(self, contract_number: str) -> list[Bill]:

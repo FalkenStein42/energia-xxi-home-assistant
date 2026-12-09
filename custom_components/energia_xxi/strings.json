@@ -27,7 +27,8 @@
     "error": {
       "cannot_connect": "Unable to connect or retrieve contracts",
       "invalid_auth": "Invalid authentication",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "wrong_account": "These credentials belong to an account that doesn't have the configured contract"
     },
     "abort": {
       "already_configured": "This contract is already configured",
@@ -47,6 +48,11 @@
       "latest_bill": {
         "name": "Latest bill"
       }
+    }
+  },
+  "exceptions": {
+    "refresh_cooldown": {
+      "message": "Energía XXI was refreshed less than 5 minutes ago. Try again in {minutes} min"
     }
   }
 }
